@@ -216,7 +216,7 @@ exp = Experiment("control", ["t1", "t2"], "2024-03-01", "2024-03-14",
                  expected_traffic={"control": 1, "t1": 1, "t2": 1})
 ios = MetricTable("SELECT * FROM analytics.app_events WHERE os = 'ios'", [Count("clicks")], name="ios_events")
 
-exp.validate(ios)  # users in two flights, segment values that change, flights without users
+exp.validate(ios)  # users in two flights, segment values that change, values that don't parse, ...
 results = exp.analyze(ios)
 results.srm()      # one test per control/treatment pair
 ```
@@ -346,6 +346,10 @@ For treatment T and control C, with estimates θ and variances V:
 
 Set the columns once on the `Experiment`. A table with a different schema passes its own
 `MetricTable(columns=...)` or `FlightMapping(source, columns)`.
+
+A value that doesn't parse is NULL, whatever the Spark version or ANSI setting: a time or exposure time
+that isn't a date drops its row, and a metric value that isn't a number counts as missing. `validate()`
+counts both. On Spark 3.3 and 3.4 with ANSI mode on, a time that doesn't fit `time_format` still fails.
 
 ### Pre-joined tables vs a flight mapping
 

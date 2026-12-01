@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1 (2026-12-01)
+
+Fixed:
+
+- With ANSI mode on, the default from Spark 4, a single value that doesn't parse (a time that isn't a
+  date, or a metric value that isn't a number) failed the whole analysis. It is now NULL on every Spark
+  version, as it always was without ANSI mode: such a time drops its row, and such a metric value counts
+  as missing. `validate()` counts them, for string columns (and integer days). On Spark 3.3 and 3.4,
+  which have no `try_to_timestamp`, a time that doesn't fit `time_format` still fails in ANSI mode.
+- CI tests the oldest supported PySpark, 3.3. The job meant to cover it was installing the newest 3.x.
+
 ## 0.4.0 (2026-11-30)
 
 Added (#2):

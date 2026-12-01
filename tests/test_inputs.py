@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 from pyspark.sql import functions as F
 
-from breakitdown import Columns, Count, Experiment, MetricTable, Quantile
+from breakitdown import Columns, Count, Experiment, FlightMapping, MetricTable, Quantile
 from . import reference as ref
 from .reference import check, row
 
@@ -116,3 +116,70 @@ def test_missing_columns_are_reported_before_any_job(small):
     experiment = Experiment("control", ["t1"], ref.START, ref.END, user_segments="platform")
     with pytest.raises(ValueError, match=r"missing column\(s\) \['platform'\]"):
         experiment.analyze(MetricTable(sdf, [Count("clicks")]))
+
+
+def spark_version(spark):
+    major, minor = spark.version.split(".")[:2]
+    return int(major), int(minor)
+
+
+UNPARSED = {  # the time column's type and format, and four rows' times: the third isn't a date
+    "ISO strings": ("string", None, ["2024-03-01", "2024-03-02", "2024-03-xx", "2024-03-03"]),
+    "yyyyMMdd strings": ("string", "yyyyMMdd", ["20240301", "20240302", "2024xx01", "20240303"]),
+    "yyyyMMdd integers": ("int", None, [20240301, 20240302, 20241345, 20240303]),
+}
+
+
+@pytest.mark.parametrize("ansi", ["false", "true"])
+@pytest.mark.parametrize("layout", UNPARSED)
+def test_values_that_do_not_parse_are_missing(spark, layout, ansi):
+    """Spark reads such values as NULL, or with ANSI mode on (the default from Spark 4) fails the whole
+    query. breakitdown reads them as NULL either way: a row whose time isn't a date is dropped, and a
+    metric value that isn't a number is missing."""
+    time_type, time_format, times = UNPARSED[layout]
+    if ansi == "true" and (time_format or time_type == "int") and spark_version(spark) < (3, 5):
+        pytest.skip("Spark before 3.5 has no try_to_timestamp")
+    rows = [("a", "control", times[0], "1"), ("b", "t1", times[1], "2"), ("c", "t1", times[2], "3"),
+            ("d", "control", times[3], "n/a")]
+    df = spark.createDataFrame(rows, f"ruid string, flight string, ds {time_type}, clicks string")
+    experiment = Experiment("control", ["t1"], "2024-03-01", "2024-03-03", columns=Columns(time="ds", time_format=time_format))
+    table = MetricTable(df, [Count("clicks"), Quantile("clicks", [0.5], name="clicks_p50")])
+    previous = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    try:
+        overall = experiment.analyze(table, daily=False, enforce_min_sample=False).overall().set_index("metric")
+        checks = experiment.validate(table).set_index("check")
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", previous)
+    # c's only row has no day, so c is not in the population; d's clicks are missing, so 0.
+    assert overall.loc["clicks", ["n_control", "n_treatment", "value_control", "value_treatment"]].tolist() == [2, 1, 0.5, 2]
+    assert overall.loc["clicks_p50", ["value_control", "value_treatment"]].tolist() == [1, 2]
+    assert checks.loc["rows whose time can't be read", "value"] == 1
+    assert checks.loc["values of 'clicks' that aren't numbers", "value"] == 1
+    assert not checks.loc["rows whose time can't be read", "ok"]
+
+
+def test_validate_counts_exposure_times_that_do_not_parse(spark):
+    rows = [("a", "control", "2024-03-01", "2024-03-01", 1), ("b", "t1", "2024-03-02", "soon", 2)]
+    df = spark.createDataFrame(rows, "ruid string, flight string, event_time string, exposure_time string, clicks int")
+    prejoined = Experiment("control", ["t1"], ref.START, ref.END, columns=Columns(exposure="exposure_time"))
+    checks = prejoined.validate(MetricTable(df, [Count("clicks")])).set_index("check")
+    assert checks.loc["rows whose exposure time can't be read", "value"] == 1
+    assert checks.loc["rows whose time can't be read", "value"] == 0
+    assert "values of 'clicks' that aren't numbers" not in checks.index  # an int column can't hold one
+    mapping = spark.createDataFrame([("a", "control", "2024-03-01"), ("b", "t1", "soon")],
+                                    "ruid string, flight string, exposure_time string")
+    mapped = Experiment("control", ["t1"], ref.START, ref.END, mapping=FlightMapping(mapping, Columns(exposure="exposure_time")))
+    checks = mapped.validate(MetricTable(df.drop("flight", "exposure_time"), [Count("clicks")])).set_index("check")
+    assert checks.loc["mapping rows whose exposure time can't be read", "value"] == 1
+    assert checks.loc["metric rows whose time can't be read", "value"] == 0
+
+
+def test_a_time_format_with_quoted_text(spark):
+    """The format goes into a SQL string, so its quotes must survive: ``'T'`` here."""
+    rows = [("a", "control", "2024-03-01T08:00:00", 1), ("b", "t1", "2024-03-02T09:30:00", 2), ("c", "t1", "later", 5)]
+    df = spark.createDataFrame(rows, "ruid string, flight string, ts string, clicks int")
+    experiment = Experiment("control", ["t1"], ref.START, ref.END,
+                            columns=Columns(time="ts", time_format="yyyy-MM-dd'T'HH:mm:ss"))
+    overall = experiment.analyze(MetricTable(df, [Count("clicks")]), daily=False, enforce_min_sample=False).overall()
+    assert overall.iloc[0][["n_control", "n_treatment", "value_control", "value_treatment"]].tolist() == [1, 1, 1, 2]

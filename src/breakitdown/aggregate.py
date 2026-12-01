@@ -34,7 +34,7 @@ from pyspark.sql import types as T
 
 from ._common import NULL_LABEL, OVERALL, SEPARATOR, Period, SegmentSpec, quote, segment_columns, segment_name
 from .columns import Columns
-from .metrics import Quantile, QuantileMethod, UnitMetric
+from .metrics import Quantile, QuantileMethod, UnitMetric, as_number
 
 UNIT = "__unit"
 FLIGHT = "__flight"
@@ -126,7 +126,12 @@ def require_columns(df: DataFrame, columns: Iterable[str], where: str) -> None:
 
 
 def day_column(df: DataFrame, name: str, time_format: Optional[str]) -> Column:
-    """Calendar day of a DATE, TIMESTAMP, string or yyyyMMdd-integer column."""
+    """Calendar day of a DATE, TIMESTAMP, string or yyyyMMdd-integer column.
+
+    A string or integer that isn't a date is NULL, on every Spark version, rather than failing the whole
+    query, as parsing does when ANSI mode is on (the default from Spark 4). Spark 3.3 and 3.4 have no
+    ``try_to_timestamp``, so there a value that doesn't fit ``time_format`` still fails in ANSI mode.
+    """
     dtype = _field_type(df, name)
     col = F.col(quote(name))
     if isinstance(dtype, T.DateType):
@@ -134,10 +139,32 @@ def day_column(df: DataFrame, name: str, time_format: Optional[str]) -> Column:
     if isinstance(dtype, _TIMESTAMP_TYPES):
         return F.to_date(col)
     if isinstance(dtype, T.StringType):
-        return F.to_date(col, time_format) if time_format else F.to_date(col)
+        return _parse_day(df, quote(name), time_format)
     if isinstance(dtype, _INTEGRAL_TYPES):
-        return F.to_date(col.cast("string"), time_format or "yyyyMMdd")
+        return _parse_day(df, f"CAST({quote(name)} AS STRING)", time_format or "yyyyMMdd")
     raise TypeError(f"Column {name!r} has type {dtype.simpleString()}; expected date, timestamp, string or integer.")
+
+
+def _parse_day(df: DataFrame, text: str, time_format: Optional[str]) -> Column:
+    """The day of a SQL string expression, NULL when it doesn't parse."""
+    if not time_format:
+        return F.expr(f"try_cast({text} AS DATE)")
+    pattern = "'" + time_format.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    if _spark_version(df) >= (3, 5):
+        return F.expr(f"to_date(try_to_timestamp({text}, {pattern}))")
+    return F.expr(f"to_date({text}, {pattern})")
+
+
+def _spark_version(df: DataFrame) -> Tuple[int, int]:
+    major, minor = df.sparkSession.version.split(".")[:2]
+    return int(major), int(minor)
+
+
+def may_not_parse(df: DataFrame, name: str, as_day: bool) -> bool:
+    """``name`` is read by parsing, so it may hold values that don't parse: it is a string column (or,
+    read as a day, an integer one). Other columns can't, so ``validate()`` needs no job to check them."""
+    dtype = _field_type(df, name)
+    return isinstance(dtype, T.StringType) or (as_day and isinstance(dtype, _INTEGRAL_TYPES))
 
 
 def is_timestamp(df: DataFrame, name: str) -> bool:
@@ -680,9 +707,9 @@ def quantile_stats(
     """Sufficient statistics of one Quantile metric, for every grouping."""
     user_cols = segment_columns(user_specs)
     metric_cols = segment_columns(metric_specs)
-    raw = F.col(quote(metric.col))
+    number = as_number(metric.col)  # unclipped, so a NaN is dropped here rather than clipped to ``upper``
     events = prepared.select_rows(
-        raw.isNotNull() & ~F.isnan(raw.cast("double")),
+        number.isNotNull() & ~F.isnan(number),
         [*_cols((UNIT, FLIGHT, DAY, *metric_cols)), metric.value().alias(VALUE)],
         user_cols,
     )

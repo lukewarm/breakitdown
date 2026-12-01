@@ -15,7 +15,7 @@ from . import aggregate, compare
 from ._common import DateLike, Period, SegmentsLike, normalize_segments, quote, segment_columns, to_date
 from .aggregate import CUMULATIVE, DAILY, FLIGHT, UNIT
 from .columns import Columns
-from .metrics import Metric, Quantile, UnitMetric
+from .metrics import Metric, Quantile, UnitMetric, as_number
 from .results import ExperimentResults
 from .tables import FlightMapping, MetricTable, load_source
 
@@ -359,11 +359,11 @@ class Experiment:
         """Data checks for one MetricTable, as a small table of (check, value, ok).
 
         Pre-joined mode checks the table: units in the date range, rows that list more than one of
-        the flights (for a list flight column), units seen in more than one flight (left out of the
-        analysis unless ``exclude_multi_flight_units`` is False), units whose user segment values
-        change between rows (the analysis uses the value on their earliest row), and flights with no
-        units. Mapping mode runs the same checks on the mapping and counts metric rows whose unit is
-        not mapped.
+        the flights (for a list flight column), times and metric values that don't parse (for string
+        columns), units seen in more than one flight (left out of the analysis unless
+        ``exclude_multi_flight_units`` is False), units whose user segment values change between rows
+        (the analysis uses the value on their earliest row), and flights with no units. Mapping mode
+        runs the same checks on the mapping and counts metric rows whose unit is not mapped.
         """
         spark = self._session([table])
         user_cols = segment_columns(self.user_segments)
@@ -378,13 +378,16 @@ class Experiment:
             in_range = aggregate.day_column(source, columns.time, columns.time_format).between(
                 F.lit(self.start), F.lit(self.end))
             checks += _several_flights_check(source, columns, self.flights, in_range)
+            days = [("time", columns.time)] + ([("exposure time", columns.exposure)] if columns.exposure else [])
+            checks += _unparsed_checks(source, "rows", columns, days, table.input_columns, in_range)
         else:
             mapping_columns = self.mapping.columns or self.columns
             mapping = load_source(self.mapping.source, spark)
             rows = aggregate.mapping_rows(mapping, mapping_columns, None, self.flights, user_cols, "FlightMapping")
             columns = table.columns or self.columns
             metric_df = load_source(table.source, spark)
-            aggregate.require_columns(metric_df, [columns.unit, columns.time], f"MetricTable {table.name!r}")
+            aggregate.require_columns(metric_df, [columns.unit, columns.time, *table.input_columns],
+                                      f"MetricTable {table.name!r}")
             day = aggregate.day_column(metric_df, columns.time, columns.time_format)
             in_range = metric_df.where(day.between(F.lit(self.start), F.lit(self.end))).select(
                 F.col(quote(columns.unit)).alias(UNIT)
@@ -393,6 +396,10 @@ class Experiment:
             checks.append(("metric rows in date range", in_range.count(), None))
             checks.append(("metric rows whose unit is not in the mapping", unmatched.count(), None))
             checks += _several_flights_check(mapping, mapping_columns, self.flights)
+            checks += _unparsed_checks(metric_df, "metric rows", columns, [("time", columns.time)], table.input_columns,
+                                       day.between(F.lit(self.start), F.lit(self.end)))
+            if mapping_columns.exposure:
+                checks += _unparsed_checks(mapping, "mapping rows", mapping_columns, [("exposure time", mapping_columns.exposure)])
         per_unit = rows.groupBy(UNIT).agg(
             F.countDistinct(FLIGHT).alias("__flights"),
             *[F.countDistinct(F.col(quote(c))).alias(f"__s{i}") for i, c in enumerate(user_cols)],
@@ -427,6 +434,37 @@ def _several_flights_check(
     keep, count = several
     rows = df.where(keep if in_range is None else keep & in_range)
     return [("rows that list more than one flight", int(count(rows).first()["rows"]), None)]
+
+
+def _unparsed_checks(
+    df: DataFrame,
+    rows: str,
+    columns: Columns,
+    days: Sequence[Tuple[str, str]],
+    numbers: Sequence[str] = (),
+    in_range: Optional[Column] = None,
+) -> List[Tuple[str, Any, Optional[bool]]]:
+    """Values read as NULL because they don't parse. A time or exposure time that isn't a date drops its
+    row, so these are counted over all rows (such a row can't be placed in the date range); a metric
+    value that isn't a number counts as missing, counted in the date range. Only string columns, and
+    integer days, can hold such values, so tables without them cost no job."""
+
+    def count(frame: DataFrame, tests: List[Tuple[str, Column]]) -> List[Tuple[str, Any, Optional[bool]]]:
+        if not tests:
+            return []
+        summary = frame.agg(*[F.count(F.when(test, True)).alias(f"c{i}") for i, (_, test) in enumerate(tests)]).first()
+        return [(label, int(summary[f"c{i}"]), summary[f"c{i}"] == 0) for i, (label, _) in enumerate(tests)]
+
+    day_tests = [
+        (f"{rows} whose {what} can't be read",
+         F.col(quote(col)).isNotNull() & aggregate.day_column(df, col, columns.time_format).isNull())
+        for what, col in days if aggregate.may_not_parse(df, col, as_day=True)
+    ]
+    number_tests = [
+        (f"values of {col!r} that aren't numbers", F.col(quote(col)).isNotNull() & as_number(col).isNull())
+        for col in numbers if aggregate.may_not_parse(df, col, as_day=False)
+    ]
+    return count(df, day_tests) + count(df if in_range is None else df.where(in_range), number_tests)
 
 
 def _readable(sufficient_stats: pd.DataFrame, keyed_metrics: Sequence[Tuple[str, Metric]]) -> pd.DataFrame:

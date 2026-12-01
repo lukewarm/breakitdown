@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - python: "3.9"
-            pyspark: "pyspark>=3.3,<4"
+            pyspark: "pyspark==3.3.*"  # the oldest supported, which pip would otherwise skip for the newest 3.x
             os: ubuntu-24.04  # setup-python has no Python 3.9 for newer Ubuntu images
           - python: "3.12"
             pyspark: "pyspark>=3.5,<4"

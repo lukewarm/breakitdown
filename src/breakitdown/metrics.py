@@ -126,8 +126,11 @@ class UnitMetric(Metric):
         raise NotImplementedError
 
 
-def _number(col: str) -> Column:
-    return F.col(quote(col)).cast("double")
+def as_number(col: str) -> Column:
+    """``col`` as a double. A value that isn't a number (say ``"n/a"`` in a string column) is NULL, so
+    missing, on every Spark version: a plain cast fails the whole query instead when ANSI mode is on,
+    the default from Spark 4."""
+    return F.expr(f"try_cast({quote(col)} AS DOUBLE)")
 
 
 def _setup(metric: Metric, default_name: str) -> None:
@@ -164,7 +167,7 @@ class Count(UnitMetric):
         return (self.col,)
 
     def unit_aggregations(self, key: str) -> Dict[str, Column]:
-        return {key: F.sum(_number(self.col))}
+        return {key: F.sum(as_number(self.col))}
 
     def group_aggregations(self, key: str) -> Dict[str, Column]:
         x = F.coalesce(F.col(key), F.lit(0.0))
@@ -206,8 +209,8 @@ class Binary(UnitMetric):
 
     def unit_aggregations(self, key: str) -> Dict[str, Column]:
         if self.min_sum is None:
-            return {key: F.max(F.when(_number(self.col) > 0, F.lit(1.0)).otherwise(F.lit(0.0)))}
-        return {key: F.when(F.sum(_number(self.col)) >= float(self.min_sum), F.lit(1.0)).otherwise(F.lit(0.0))}
+            return {key: F.max(F.when(as_number(self.col) > 0, F.lit(1.0)).otherwise(F.lit(0.0)))}
+        return {key: F.when(F.sum(as_number(self.col)) >= float(self.min_sum), F.lit(1.0)).otherwise(F.lit(0.0))}
 
     def group_aggregations(self, key: str) -> Dict[str, Column]:
         return {f"{key}__hits": F.sum(F.coalesce(F.col(key), F.lit(0.0)))}
@@ -413,7 +416,7 @@ class Quantile(Metric):
 
     def value(self) -> Column:
         """The row value used for the quantile: ``col`` as a double, clipped to [lower, upper]."""
-        value = _number(self.col)
+        value = as_number(self.col)
         if self.lower is not None:
             value = F.greatest(value, F.lit(float(self.lower)))
         if self.upper is not None:
