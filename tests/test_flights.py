@@ -79,8 +79,8 @@ def test_one_flight_per_row_is_pushed_down_to_the_source(spark, assignments, tmp
     path = str(tmp_path / "events")
     events(spark, assignments, lambda ruid, search, feed: search).write.parquet(path)
     df = spark.read.parquet(path)
-    keep, flight = aggregate.experiment_flight(df, Columns(), ["search_c", "search_t1"])
-    assert "In(flight" in pushed_filters(df.where(keep).select(flight))
+    keep, add_flight = aggregate.experiment_flight(df, Columns(), ["search_c", "search_t1"])
+    assert "In(flight" in pushed_filters(add_flight(df.where(keep)).select(aggregate.FLIGHT))
 
 
 def pushed_filters(df):
@@ -97,6 +97,8 @@ def test_flight_mapping_can_list_flights(spark, assignments, expected):
     experiment = Experiment("search_c", ["search_t1"], START, END,
                             mapping=FlightMapping(mapping, Columns(flight_separator=",")))
     pd.testing.assert_frame_equal(overall(experiment, clicks), expected["search"])
+    checks = experiment.validate(MetricTable(clicks, [Count("clicks")])).set_index("check")
+    assert checks.loc["rows that list more than one flight", "value"] == 0
 
 
 def test_a_unit_in_two_flights_is_left_out_unless_asked(spark, assignments):
@@ -154,3 +156,94 @@ def test_mapping_end_date_filter_reaches_the_source(spark, tmp_path):
     rows = aggregate.mapping_rows(spark.read.parquet(path), Columns(exposure="exposure_time"),
                                   Period(dt.date(2024, 3, 1), dt.date(2024, 3, 7)), ["control", "t1"], [], "FlightMapping")
     assert "LessThan(exposure_time" in pushed_filters(rows)
+
+
+def cased(ruid, flight):
+    """``flight`` in one of three casings, by user, as when loggers disagree."""
+    return [flight, flight.upper(), flight.capitalize()][int(ruid[1:]) % 3]
+
+
+ANY_CASE = {
+    "comma-separated": (lambda ruid, search, feed: f"{cased(ruid, search)},{cased(ruid, feed)}", "string", ","),
+    "spaces around names": (lambda ruid, search, feed: f" {cased(ruid, feed)} , {cased(ruid, search)} ", "string", ","),
+    "array": (lambda ruid, search, feed: [cased(ruid, search), cased(ruid, feed)], "array<string>", None),
+    "one flight per row": (lambda ruid, search, feed: cased(ruid, search), "string", None),
+}
+
+
+@pytest.mark.parametrize("layout", ANY_CASE)
+def test_flights_match_whatever_their_case(spark, assignments, expected, layout):
+    flight, flight_type, separator = ANY_CASE[layout]
+    shared = events(spark, assignments, flight, flight_type)
+    columns = Columns(flight_separator=separator, flight_case_sensitive=False)
+    for name in ["search"] if layout == "one flight per row" else EXPERIMENTS:
+        control, treatment = EXPERIMENTS[name]
+        pd.testing.assert_frame_equal(overall(Experiment(control, [treatment], START, END, columns=columns), shared),
+                                      expected[name])
+
+
+@pytest.mark.parametrize("flight_type", ["string", "array<string>"])
+def test_a_row_can_count_in_the_first_flight_it_lists(spark, assignments, expected, flight_type):
+    """One user in ten logs the other arm too, after their own: "first" reads their own arm."""
+    other = {"search_c": "search_t1", "search_t1": "search_c"}
+
+    def flight(ruid, search, feed):
+        listed = [search, other[search], feed] if int(ruid[1:]) % 10 == 0 else [feed, search]
+        return listed if flight_type == "array<string>" else ",".join(listed)
+
+    shared = events(spark, assignments, flight, flight_type)
+    first = Experiment("search_c", ["search_t1"], START, END,
+                       columns=Columns(flight_separator=",", flight_resolution="first"))
+    pd.testing.assert_frame_equal(overall(first, shared), expected["search"])
+    both = [days for ruid, _, _, days in assignments if int(ruid[1:]) % 10 == 0]
+    checks = first.validate(MetricTable(shared, [Count("clicks")])).set_index("check")
+    assert checks.loc["rows that list more than one flight", "value"] == sum(len(days) for days in both)
+    every = overall(Experiment("search_c", ["search_t1"], START, END, columns=Columns(flight_separator=",")), shared)
+    assert every.iloc[0]["n_control"] + every.iloc[0]["n_treatment"] == len(assignments) - len(both)
+
+
+ROWS = ["{c}", "{c};x", "x;{c}", "x;{c};y", "{c}2;x", "x;x{c}", "x;{c}_v2;y", " x ; {t} ", "{T};x", "x;{t};{c}"]
+
+
+@pytest.mark.parametrize("names", [("a_control", "a_treatment"), ("ranking_v2_control", "ranking_v2_treatment"),
+                                   ("exp0042-control", "exp0042-treatment")])
+def test_a_flight_is_a_whole_item_of_the_list(spark, names):
+    """The names take different cheap filters: none shared (``a_``), a long shared prefix, and with any
+    case, the digits they share (``0042-``). Either way the same items match."""
+    c, t = names
+    rows = [r.format(c=c, t=t, T=t.upper()) for r in ROWS]
+    df = spark.createDataFrame([(r,) for r in rows], "flight string")
+
+    def read(**options):
+        keep, add_flight = aggregate.experiment_flight(df, Columns(flight_separator=";", **options), [c, t])
+        return sorted(tuple(r) for r in add_flight(df.where(keep)).select("flight", aggregate.FLIGHT).collect())
+
+    found = [(rows[0], c), (rows[1], c), (rows[2], c), (rows[3], c), (rows[7], t), (rows[9], c), (rows[9], t)]
+    assert read() == sorted(found)
+    assert read(flight_resolution="first") == sorted(found[:-2] + [(rows[9], t)])
+    assert read(flight_case_sensitive=False) == sorted(found + [(rows[8], t)])
+    assert read(flight_case_sensitive=False, flight_resolution="first") == sorted(found[:-2] + [(rows[9], t), (rows[8], t)])
+    keep, count = aggregate.several_flights(df, Columns(flight_separator=";"), [c, t])
+    assert count(df.where(keep)).first()["rows"] == 1
+
+
+def test_flight_names_no_list_can_name_are_rejected(spark):
+    df = spark.createDataFrame([("a,b",)], "flight string")
+    with pytest.raises(ValueError, match="contain the flight_separator"):
+        aggregate.experiment_flight(df, Columns(flight_separator=","), ["a,b", "c"])
+    with pytest.raises(ValueError, match="not distinct when case is ignored"):
+        aggregate.experiment_flight(df, Columns(flight_separator=",", flight_case_sensitive=False), ["T1", "t1"])
+    with pytest.raises(ValueError, match="flight_resolution"):
+        Columns(flight_resolution="last")
+
+
+@pytest.mark.parametrize("options", [{}, {"flight_resolution": "first"}, {"flight_case_sensitive": False}])
+def test_a_list_is_tidied_once_a_row(spark, options):
+    """Spark must not copy the list's tidying into a filter of its own: for a plain explode it infers one
+    and pushes it below the projections, which ran the regex once per test instead of once a row."""
+    df = spark.createDataFrame([("u1", "a_control;x")], "ruid string, flight string")
+    columns, flights = Columns(flight_separator=";", **options), ["a_control", "a_t1"]
+    keep, add_flight = aggregate.experiment_flight(df, columns, flights)
+    keep, count = aggregate.several_flights(df, columns, flights)  # validate()'s check
+    for rows in (add_flight(df.where(keep)).select("ruid", aggregate.FLIGHT), count(df.where(keep))):
+        assert rows._jdf.queryExecution().optimizedPlan().toString().count("regexp_replace") == 1

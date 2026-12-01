@@ -38,9 +38,18 @@ class Columns:
     flight_separator:
         Set it when a string ``flight`` column lists several flights, e.g. ``","`` for
         ``"search_c,feed_t1"``. Spaces around each flight are ignored, and rows that name none of the
-        experiment's flights are dropped with a cheap test before any splitting. The default,
-        ``None``, reads one flight per row with an exact match, which Spark can push down to the
-        source to skip files, partitions and row groups of other flights.
+        experiment's flights are dropped with a cheap test before anything else. Flight names must
+        not contain the separator. The default, ``None``, reads one flight per row with an exact
+        match, which Spark can push down to the source to skip files, partitions and row groups of
+        other flights.
+    flight_resolution:
+        For a list of flights: ``"all"`` (default) puts a row that lists two of the experiment's
+        flights in both, so its unit is in two flights; ``"first"`` puts it in the one listed first,
+        for logs where the first listed flight is the assignment. ``validate()`` counts such rows.
+    flight_case_sensitive:
+        Set it to False to match flight names whatever their case in the data, e.g. ``T1`` and
+        ``t1``. Results still use the names given to ``Experiment``. It lower-cases each list it
+        reads, and with one flight per row Spark can no longer push the match down to the source.
     """
 
     unit: str = "ruid"
@@ -49,3 +58,9 @@ class Columns:
     exposure: Optional[str] = None
     time_format: Optional[str] = None
     flight_separator: Optional[str] = None
+    flight_resolution: str = "all"
+    flight_case_sensitive: bool = True
+
+    def __post_init__(self) -> None:
+        if self.flight_resolution not in ("all", "first"):
+            raise ValueError(f"flight_resolution must be 'all' or 'first', got {self.flight_resolution!r}.")

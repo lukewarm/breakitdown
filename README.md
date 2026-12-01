@@ -155,8 +155,18 @@ feed.analyze(shared).overall()
 ```
 
 An array column is read as a list without the setting. Rows that name none of the experiment's flights
-are dropped with a cheap text test before any splitting. Without a separator, breakitdown expects one
-flight per row and matches it exactly, so Spark can skip files and partitions that hold other flights.
+are dropped with a cheap text test, and the rest are searched for each flight without splitting the
+list, which keeps wide lists cheap. Without a separator, breakitdown expects one flight per row and
+matches it exactly, so Spark can skip files and partitions that hold other flights.
+
+Two options cover other ways of logging flights:
+
+* `Columns(flight_resolution="first")`: a row that lists two of the experiment's flights counts in the
+  one listed first, for logs where the first is the assignment. By default it counts in both, and its
+  user is then in two flights. `validate()` counts such rows either way.
+* `Columns(flight_case_sensitive=False)`: flight names match whatever their case, e.g. `T1` and `t1`,
+  and results keep the names given to `Experiment`. Each list is lower-cased first, which costs more,
+  and with one flight per row Spark can no longer skip other flights' data.
 
 ### Joining a flight mapping (opt-in)
 
@@ -214,25 +224,37 @@ results.srm()      # one test per control/treatment pair
 A source can be a table name, a SQL query or a Spark DataFrame. Don't pre-filter dates: breakitdown
 filters the time column itself, and Spark prunes partitions on it.
 
+### Withholding small groups of users
+
+```python
+results = exp.analyze(ios, suppress_below=10)
+```
+
+A result row where a flight has 1 to 9 users keeps only the other flight's user count. Its values,
+differences, variances and inference are withheld, and its `outcome` is `suppressed`. `population`
+withholds those counts too, and `sufficient_stats` is left empty. This hides the small cells only:
+someone could still work one out from the others, say the overall result minus the visible segments.
+
 ## API at a glance
 
 ```text
 Experiment(control, treatments, start, end, *, user_segments=None, mapping=None, columns=None,
            expected_traffic=None, exclude_multi_flight_units=True, spark=None)
-    .analyze(metric_tables, *, daily=True, alpha=0.05, enforce_min_sample=True,
-             hte_alpha=0.001, hte_min_units=10_000, hte_scale="absolute", cache=True) -> ExperimentResults
+    .analyze(metric_tables, *, daily=True, alpha=0.05, enforce_min_sample=True, hte_alpha=0.001,
+             hte_min_units=10_000, hte_scale="absolute", suppress_below=None, cache=True) -> ExperimentResults
     .validate(metric_table) -> pandas.DataFrame
 
 MetricTable(source, metrics, name="", metric_segments=None, columns=None, inner_join=False, daily=True)
 FlightMapping(source, columns=None)
-Columns(unit="ruid", flight="flight", time="event_time", exposure=None, time_format=None, flight_separator=None)
+Columns(unit="ruid", flight="flight", time="event_time", exposure=None, time_format=None, flight_separator=None,
+        flight_resolution="all", flight_case_sensitive=True)
 
-Count(col, name="", label="", direction="up")
-Binary(col, name="", label="", direction="up", min_sum=None)
-Ratio(numerator, denominator, name="", label="", direction="up")     # numerator/denominator: column, Count or Binary
-MeanRatio(numerator, denominator, name="", label="", direction="up") # the same inputs; mean of per-unit ratios
+Count(col, name="", label="", direction="up", min_units=200)
+Binary(col, name="", label="", direction="up", min_sum=None, min_events=10)
+Ratio(numerator, denominator, name="", label="", direction="up", min_units=100)     # numerator/denominator: column, Count or Binary
+MeanRatio(numerator, denominator, name="", label="", direction="up", min_units=200) # the same inputs; mean of per-unit ratios
 Quantile(col, quantiles=(0.5, 0.9), method="regular", bandwidth=0.001, lower=None, upper=None,
-         resolution=1.0, accuracy=10_000, name="", label="", direction="up")
+         resolution=1.0, accuracy=10_000, name="", label="", direction="up", min_units=1000, min_events=2000)
 ```
 
 `ExperimentResults` views. Those with a `granularity` argument accept `"cumulative"` (the default)
@@ -290,7 +312,8 @@ For treatment T and control C, with estimates θ and variances V:
   * Quantile: n ≥ 1,000 and at least 2,000 rows.
 
   Below these, `sufficient_sample` is False, and the CIs and p-value are left empty unless you pass
-  `enforce_min_sample=False`.
+  `enforce_min_sample=False`. A metric can set its own, e.g. `Count("clicks", min_units=50)` or
+  `Binary("clicks", min_events=5)`.
 * **Multiple testing:** `p_value_bh` is Benjamini–Hochberg across all metrics and quantiles of one
   comparison cell, meaning the same treatment, day and segment values.
 * **Sample ratio mismatch:** `srm_p_value` tests each control/treatment pair on its own, as a
@@ -315,6 +338,8 @@ For treatment T and control C, with estimates θ and variances V:
 | `unit` | `ruid` | Randomization unit id |
 | `flight` | `flight` | The unit's flight, compared as a string. A row can also list several flights: a string (set `flight_separator`) or an array. |
 | `flight_separator` | `None` | Set it, e.g. to `","`, when a string `flight` column lists several flights; spaces around each are ignored. `None`: one flight per row, matched exactly, so Spark can skip other flights' data. |
+| `flight_resolution` | `"all"` | For a list: `"all"` counts a row that lists two of the experiment's flights in both; `"first"` in the one listed first. |
+| `flight_case_sensitive` | `True` | `False` matches flight names whatever their case; results keep the names given to `Experiment`. |
 | `time` | `event_time` | DATE, TIMESTAMP, string or `yyyyMMdd` integer. Filtered to `start..end` and bucketed by calendar day in the Spark session time zone. |
 | `exposure` | `None` | Optional first-exposure time, with the same types as `time` |
 | `time_format` | `None` | Spark datetime pattern for string or integer times; strings default to `yyyy-MM-dd` |

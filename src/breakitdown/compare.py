@@ -19,6 +19,10 @@ from .metrics import Metric
 GROUP_KEYS = ["period", "granularity", "day", "user_segment", "user_segment_value", "metric_segment", "metric_segment_value"]
 USER_KEYS = ["period", "granularity", "day", "user_segment", "user_segment_value"]
 INFERENCE = ["diff_ci_lower", "diff_ci_upper", "pct_diff_ci_lower", "pct_diff_ci_upper", "p_value", "std_error", "pct_std_error"]
+# Withheld from a suppressed row, besides the unit count of each small flight.
+SUPPRESSED_VALUES = ["value_control", "value_treatment", "var_control", "var_treatment", "diff", "pct_diff",
+                     *INFERENCE, "srm_p_value"]
+SUPPRESSED = "_suppressed"  # marks suppressed rows until finalize() sets their outcome
 
 RESULT_COLUMNS = [
     "metric_table", "metric", "label", "kind", "direction", "quantile",
@@ -52,6 +56,7 @@ def compare_table(
     alpha: float,
     enforce_min_sample: bool,
     expected_traffic: Optional[Mapping[str, float]],
+    suppress_below: Optional[int] = None,
 ) -> pd.DataFrame:
     """Compare every treatment with control for the metrics of one sufficient-statistics frame."""
     if sufficient_stats.empty:
@@ -68,7 +73,8 @@ def compare_table(
         if "day" not in groups.columns:
             groups = groups.assign(day=pd.NaT)
         frames += _compare_grid(
-            table_name, keyed_metrics, grid, groups, flights, alpha, enforce_min_sample, expected_traffic
+            table_name, keyed_metrics, grid, groups, flights, alpha, enforce_min_sample, expected_traffic,
+            suppress_below,
         )
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
@@ -103,6 +109,7 @@ def _compare_grid(
     alpha: float,
     enforce_min_sample: bool,
     expected_traffic: Optional[Mapping[str, float]],
+    suppress_below: Optional[int],
 ) -> List[pd.DataFrame]:
     k = len(flights)
     n = grid["n"].fillna(0.0).to_numpy(dtype=float)
@@ -147,8 +154,27 @@ def _compare_grid(
                     )
                 else:
                     frame["srm_p_value"] = np.nan
+                if suppress_below:
+                    _suppress(frame, small_cell(control.n, suppress_below), small_cell(treatment.n, suppress_below))
                 frames.append(frame)
     return frames
+
+
+def small_cell(n, suppress_below: int) -> np.ndarray:
+    """Counts of 1 to ``suppress_below - 1`` units, which are withheld. Zero is not."""
+    n = np.asarray(n, dtype=float)
+    return (n > 0) & (n < suppress_below)
+
+
+def _suppress(frame: pd.DataFrame, small_control: np.ndarray, small_treatment: np.ndarray) -> None:
+    """Withhold the rows where either flight has too few units: the small counts, values, differences
+    and all inference. Their outcome becomes "suppressed" in finalize()."""
+    small = small_control | small_treatment
+    frame.loc[small, SUPPRESSED_VALUES] = np.nan
+    frame.loc[small_control, "n_control"] = np.nan
+    frame.loc[small_treatment, "n_treatment"] = np.nan
+    frame["sufficient_sample"] = frame["sufficient_sample"] & ~small
+    frame[SUPPRESSED] = small
 
 
 def finalize(
@@ -171,6 +197,8 @@ def finalize(
     df["p_value_bh"] = df.groupby(BH_FAMILY, dropna=False, sort=False)["p_value"].transform(stats.bh_adjust)
     df["significant"] = (df["p_value"] < alpha).fillna(False).astype(bool)
     df["outcome"] = _outcome(df)
+    if SUPPRESSED in df:
+        df.loc[df[SUPPRESSED].fillna(False).astype(bool), "outcome"] = "suppressed"
     _add_hte(df, hte_alpha, hte_min_units, hte_scale)
     _add_contributions(df)
     order = pd.DataFrame({

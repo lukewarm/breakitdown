@@ -17,7 +17,7 @@ from .metrics import Binary, Count, Direction, MeanRatio, Metric, Quantile, Quan
 from .results import ExperimentResults
 from .tables import FlightMapping, MetricTable
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 __all__ = [
     "Experiment",

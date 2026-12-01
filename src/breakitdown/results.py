@@ -15,7 +15,7 @@ from .aggregate import CUMULATIVE, DAILY
 
 SegmentArg = Union[None, str, Sequence[str]]
 
-_ROW_COLORS = {"better": "#d7f0dd", "worse": "#f8d7da", "changed": "#fff3cd"}
+_ROW_COLORS = {"better": "#d7f0dd", "worse": "#f8d7da", "changed": "#fff3cd", "suppressed": "#e9ecef"}
 
 
 class ExperimentResults:
@@ -29,10 +29,12 @@ class ExperimentResults:
     ----------
     population:
         Units per metric table, flight and user segment (cumulative, and exposed-by-day when daily
-        results were computed). These are the denominators of all metrics.
+        results were computed). These are the denominators of all metrics. With ``suppress_below``,
+        counts under it are withheld (NaN).
     sufficient_stats:
         Per metric table, the raw per-flight sufficient statistics collected from Spark, with
-        columns named ``<metric>__<statistic>``. Useful for debugging and for re-analysis.
+        columns named ``<metric>__<statistic>``. Useful for debugging and for re-analysis. Empty with
+        ``suppress_below``.
     settings:
         The analysis options used.
     """
@@ -136,12 +138,17 @@ class ExperimentResults:
 
         def counts(flight: str, name: str) -> pd.DataFrame:
             rows = population[population["flight"] == flight]
-            return rows.groupby(keys, as_index=False)["n"].sum().rename(columns={"n": name})
+            # min_count: a count withheld by suppress_below stays withheld instead of adding up to 0.
+            return rows.groupby(keys, as_index=False)["n"].sum(min_count=1).rename(columns={"n": name})
 
         frames = []
         for order, treatment in enumerate(treatments):
-            pair = counts(control, "n_control").merge(counts(treatment, "n_treatment"), on=keys, how="outer")
-            pair = pair.fillna({"n_control": 0.0, "n_treatment": 0.0})
+            pair = counts(control, "n_control").merge(counts(treatment, "n_treatment"), on=keys, how="outer",
+                                                      indicator=True)
+            # A flight with no units in a segment value has no population row: that count is 0.
+            pair.loc[pair["_merge"] == "right_only", "n_control"] = 0.0
+            pair.loc[pair["_merge"] == "left_only", "n_treatment"] = 0.0
+            pair = pair.drop(columns="_merge")
             weight_c, weight_t = self.expected_traffic[control], self.expected_traffic[treatment]
             with np.errstate(divide="ignore", invalid="ignore"):
                 observed = pair["n_treatment"] / (pair["n_control"] + pair["n_treatment"])

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 (2026-11-30)
+
+Added (#2):
+
+- `Columns(flight_resolution="first")`: a row that lists two of the experiment's flights counts in the
+  one listed first, for logs where the first is the assignment. The default, `"all"`, counts it in both
+  as before. `validate()` now counts the rows that list more than one of the flights.
+- `Columns(flight_case_sensitive=False)`: flight names match whatever their case in the data. Results
+  keep the names given to `Experiment`.
+- `analyze(suppress_below=k)`: a small-cell floor. A result row where a flight has 1 to k − 1 users
+  keeps only the other flight's user count; values, differences, variances and inference are withheld,
+  and `outcome` is `"suppressed"`. `population` withholds such counts too, and `sufficient_stats` is
+  left empty. It hides the small cells only, not what can be worked out from the others.
+- Each metric's minimum sample is now a field, e.g. `Count("clicks", min_units=50)` or
+  `Binary("clicks", min_events=5)`. The defaults are unchanged.
+
+Changed:
+
+- Lists of flights are faster to read: one substring test when the flight names share a long prefix,
+  then plain string tests for each flight instead of splitting the list. Results are the same, except
+  with a separator of several characters, where a flight right next to a stray one of its characters
+  (`a:::b` with `::`) now matches.
+- A flight name that contains `flight_separator` now raises an error. No list could name it, so it
+  used to match nothing.
+
 ## 0.3.1 (2026-11-12)
 
 Faster analyses (#1). Results don't change, apart from one edge case in flight lists, below.

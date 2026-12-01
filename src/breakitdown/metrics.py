@@ -34,6 +34,7 @@ their estimator and sample-size rule.
 from __future__ import annotations
 
 import enum
+import numbers
 from dataclasses import dataclass
 from typing import Callable, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -107,7 +108,11 @@ class Metric:
         raise NotImplementedError
 
     def has_min_sample(self, control: stats.Estimate, treatment: stats.Estimate) -> np.ndarray:
-        """Rule-of-thumb sample sizes under which the normal approximation is not trusted."""
+        """Rule-of-thumb sample sizes under which the normal approximation is not trusted.
+
+        Each kind's thresholds are fields with defaults (``min_units``, ``min_events``), so a metric
+        can set its own, e.g. ``Count("clicks", min_units=50)``.
+        """
         raise NotImplementedError
 
 
@@ -129,6 +134,10 @@ def _setup(metric: Metric, default_name: str) -> None:
     if not metric.name:
         object.__setattr__(metric, "name", default_name)
     object.__setattr__(metric, "direction", Direction(metric.direction))
+    for threshold in ("min_units", "min_events"):
+        value = getattr(metric, threshold, 0)
+        if not isinstance(value, numbers.Real) or value < 0:
+            raise ValueError(f"{threshold} must be a number, 0 or more; got {value!r}.")
 
 
 @dataclass(frozen=True)
@@ -145,7 +154,7 @@ class Count(UnitMetric):
     direction: Union[Direction, str] = Direction.UP
 
     kind: ClassVar[str] = "count"
-    min_units: ClassVar[int] = 200
+    min_units: int = 200
 
     def __post_init__(self) -> None:
         _setup(self, self.col)
@@ -184,7 +193,7 @@ class Binary(UnitMetric):
     min_sum: Optional[float] = None
 
     kind: ClassVar[str] = "binary"
-    min_events: ClassVar[int] = 10
+    min_events: int = 10
 
     def __post_init__(self) -> None:
         _setup(self, self.col)
@@ -241,7 +250,7 @@ class Ratio(UnitMetric):
     direction: Union[Direction, str] = Direction.UP
 
     kind: ClassVar[str] = "ratio"
-    min_units: ClassVar[int] = 100
+    min_units: int = 100
 
     def __post_init__(self) -> None:
         numerator = _component(self.numerator, "numerator")
@@ -295,7 +304,7 @@ class MeanRatio(UnitMetric):
     direction: Union[Direction, str] = Direction.UP
 
     kind: ClassVar[str] = "mean_ratio"
-    min_units: ClassVar[int] = 200
+    min_units: int = 200
 
     def __post_init__(self) -> None:
         numerator = _component(self.numerator, "numerator")
@@ -373,8 +382,8 @@ class Quantile(Metric):
     direction: Union[Direction, str] = Direction.UP
 
     kind: ClassVar[str] = "quantile"
-    min_units: ClassVar[int] = 1000
-    min_events: ClassVar[int] = 2000
+    min_units: int = 1000
+    min_events: int = 2000
 
     def __post_init__(self) -> None:
         _setup(self, self.col)

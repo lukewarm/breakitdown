@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
+import os
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 from pyspark.sql import Column, DataFrame, Window
@@ -152,38 +153,180 @@ def _in_period(day: Column, period: Period) -> Column:
     return day.between(F.lit(period.start), F.lit(period.end))
 
 
-def experiment_flight(df: DataFrame, columns: Columns, flights: Sequence[str]) -> Tuple[Column, Column]:
-    """How to read the flight column: a filter for the experiment's rows, and a row's flight in it.
+def experiment_flight(
+    df: DataFrame, columns: Columns, flights: Sequence[str]
+) -> Tuple[Column, Callable[[DataFrame], DataFrame]]:
+    """How to read the flight column: a cheap filter for the experiment's rows, and a function that
+    adds their FLIGHT to the rows that pass it.
 
     One flight per row (no ``flight_separator``) is an exact match, which Spark can push down to the
-    source to skip files, partitions and row groups. A list of flights (an array column, or a string
-    split on ``flight_separator``) is filtered first with a cheap test that drops rows naming none of
-    the experiment's flights; only the rest are split. Its flight is then a generator, one output row
-    per experiment flight the row lists, so a row that lists two counts in both.
+    source to skip files, partitions and row groups; case-insensitively it cannot, as that needs
+    ``lower``. A list (an array, or a string split on ``flight_separator``) is filtered first with a
+    cheap substring test. Each flight is then found with plain string tests on the list, which never
+    splits it, and FLIGHT is a generator: a row that lists two of the flights is in both, or with
+    ``flight_resolution="first"`` in the one listed first.
     """
+    names, keys = _flight_keys(columns, flights)
+    lists = _list_reading(df, columns, names, keys)
+    if lists is None:
+        text = F.col(quote(columns.flight)).cast("string")
+        if columns.flight_case_sensitive:
+            return text.isin(names), lambda rows: rows.withColumn(FLIGHT, text)
+        lower = F.lower(text)
+        return lower.isin(keys), lambda rows: rows.withColumn(FLIGHT, _named(lower, keys, names))
+
+    def add_flight(rows: DataFrame) -> DataFrame:
+        # Separate projections, so each row's list is tidied (and lower-cased) and tested once.
+        rows = rows.withColumn(_LIST, lists.listed).withColumn(_MATCHES, lists.matches(F.col(_LIST)))
+        matches = F.col(_MATCHES)
+        if columns.flight_resolution == "first":
+            matches = F.when(F.size(matches) > 1, lists.first(F.col(_LIST), matches)).otherwise(matches)
+        # explode_outer, then drop the rows that matched nothing: for a plain explode Spark infers a
+        # filter on the matches and pushes it below the projections, copying every test into it.
+        flights = rows.select("*", F.explode_outer(matches).alias(FLIGHT)).where(F.col(FLIGHT).isNotNull())
+        return flights.drop(_LIST, _MATCHES)
+
+    return lists.keep, add_flight
+
+
+def several_flights(
+    df: DataFrame, columns: Columns, flights: Sequence[str]
+) -> Optional[Tuple[Column, Callable[[DataFrame], DataFrame]]]:
+    """For ``validate()``: a cheap filter, and a function counting the rows that pass it and list more
+    than one of the flights (one row, column ``rows``). None when the flight column holds one flight
+    per row."""
+    names, keys = _flight_keys(columns, flights)
+    lists = _list_reading(df, columns, names, keys)
+    if lists is None:
+        return None
+
+    def count(rows: DataFrame) -> DataFrame:
+        # The list in a projection of its own, as in experiment_flight, so it is tidied once a row.
+        listed = rows.select(lists.listed.alias(_LIST))
+        return listed.agg(F.count(F.when(F.size(lists.matches(F.col(_LIST))) > 1, True)).alias("rows"))
+
+    return lists.keep, count
+
+
+_LIST = "__flight_list"
+_MATCHES = "__flight_matches"
+_ARRAY_JOIN = "\u001f"  # joins an array's flights into one string, to match them whatever their case
+_SHARED_PREFIX = 6  # a prefix of all flight names this long replaces one substring test per name
+_SHARED_CASELESS = 4  # the same without case, where only characters that have no case can be tested
+
+
+@dataclass(frozen=True)
+class _ListReading:
+    """How the experiment's flights are found in a list flight column (see ``experiment_flight``)."""
+
+    keep: Column
+    """A cheap test, on the column as stored, that every row naming one of the flights passes."""
+    listed: Column
+    """The list as the tests read it: tidied and, case-insensitively, lower-cased."""
+    matches: Callable[[Column], Column]
+    """The flights, as named on the Experiment, that a ``listed`` value names."""
+    first: Callable[[Column, Column], Column]
+    """A ``listed`` value and its several matches -> the one listed first, as a one-item array."""
+
+
+def _flight_keys(columns: Columns, flights: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """The flight names, and what the data is matched against: the names, or lower-cased names."""
     names = [str(f) for f in flights]
+    keys = names if columns.flight_case_sensitive else [n.lower() for n in names]
+    if len(set(keys)) < len(keys):
+        raise ValueError(f"Flights {names} are not distinct when case is ignored.")
+    return names, keys
+
+
+def _list_reading(df: DataFrame, columns: Columns, names: List[str], keys: List[str]) -> Optional[_ListReading]:
     col = F.col(quote(columns.flight))
-    wanted = F.array(*[F.lit(name) for name in names])
     if isinstance(_field_type(df, columns.flight), T.ArrayType):
-        listed = col.cast("array<string>")
-        return F.arrays_overlap(listed, wanted), F.explode(F.array_intersect(listed, wanted))
-    text = col.cast("string")
-    sep = columns.flight_separator
-    if not sep:
-        return text.isin(names), text
-    mentions = functools.reduce(lambda a, b: a | b, [text.contains(name) for name in names])
-    # Drop the spaces around separators with one regex (compiled once per task), then split on the
-    # separator. The regex costs several times the split, so rows without a space skip it. Java splits
-    # on one plain or escaped character without compiling a pattern per row.
-    tidy = F.regexp_replace(F.trim(text), "\\s*\\Q" + sep + "\\E\\s*", sep.replace("\\", "\\\\").replace("$", "\\$"))
-    tidy = F.when(text.contains(" "), tidy).otherwise(text)
+        items = col.cast("array<string>")
+        if columns.flight_case_sensitive:
+            # Arrays hold whole flights already; array_intersect keeps the row's order.
+            wanted = F.array(*[F.lit(name) for name in names])
+            return _ListReading(F.arrays_overlap(items, wanted), items, lambda listed: F.array_intersect(listed, wanted),
+                                lambda listed, matches: F.slice(matches, 1, 1))
+        sep, keep, listed = _ARRAY_JOIN, F.lit(True), F.lower(F.array_join(items, _ARRAY_JOIN))
+    else:
+        sep = columns.flight_separator
+        if not sep:
+            return None
+        if not columns.flight_case_sensitive and sep.lower() != sep.upper():
+            raise ValueError(f"flight_separator {sep!r} has letters, so it can't be matched whatever its case.")
+        clashes = [name for name, key in zip(names, keys) if sep in key]
+        if clashes:
+            raise ValueError(f"Flights {clashes} contain the flight_separator {sep!r}, so no list can name them.")
+        text = col.cast("string")
+        keep = _prefilter(text, keys, columns.flight_case_sensitive)
+        # Drop the spaces around separators with one regex (compiled once per task), only in rows that
+        # have a space: the regex costs more than all the tests below.
+        tidy = F.regexp_replace(F.trim(text), "\\s*\\Q" + sep + "\\E\\s*", sep.replace("\\", "\\\\").replace("$", "\\$"))
+        listed = F.when(text.contains(" "), tidy).otherwise(text)
+        if not columns.flight_case_sensitive:
+            listed = F.lower(listed)
+    # Java splits on one plain or escaped character without compiling a pattern per row.
     if len(sep) > 1:
         split_on = "\\Q" + sep + "\\E"
     elif sep in ".$|()[{^?*+\\":
         split_on = "\\" + sep
     else:
         split_on = sep
-    return mentions, F.explode(F.array_intersect(F.split(tidy, split_on), wanted))
+
+    def matches(listed: Column) -> Column:
+        found = F.array(*[F.when(_listed_item(listed, sep, key), F.lit(name)) for name, key in zip(names, keys)])
+        return F.array_except(found, F.array(F.lit(None).cast("string")))
+
+    def first(listed: Column, matches: Column) -> Column:
+        # Only rows naming several flights get here, so only they are split. Should the split find none
+        # of them (a separator of several characters next to a stray one of its characters), keep all.
+        in_order = F.array_intersect(F.split(listed, split_on), F.array(*[F.lit(key) for key in keys]))
+        return F.when(F.size(in_order) > 0, F.array(_named(F.element_at(in_order, 1), keys, names))).otherwise(matches)
+
+    return _ListReading(keep, listed, matches, first)
+
+
+def _listed_item(listed: Column, sep: str, key: str) -> Column:
+    """``key`` is one of the items of the ``sep``-separated ``listed``: plain string tests, no split."""
+    return (listed == key) | listed.startswith(key + sep) | listed.endswith(sep + key) | listed.contains(sep + key + sep)
+
+
+def _named(key: Column, keys: Sequence[str], names: Sequence[str]) -> Column:
+    """The Experiment's name of a matched (maybe lower-cased) flight."""
+    if list(keys) == list(names):
+        return key
+    name = F.when(key == keys[0], F.lit(names[0]))
+    for k, n in zip(keys[1:], names[1:]):
+        name = name.when(key == k, F.lit(n))
+    return name
+
+
+def _prefilter(text: Column, keys: Sequence[str], case_sensitive: bool) -> Column:
+    """A cheap test every row naming one of the flights passes, on the column as stored.
+
+    One substring test when the flight names share a long enough prefix, else one per name. Without
+    case, only characters with no case (digits, punctuation) look the same in every casing, so the
+    test uses the longest run of those; without one, nothing is filtered before lower-casing.
+    """
+    prefix = os.path.commonprefix(list(keys))
+    if case_sensitive:
+        parts = [prefix] if len(prefix) >= _SHARED_PREFIX else list(keys)
+    else:
+        parts = [_caseless_run(prefix)]
+        if len(parts[0]) < _SHARED_CASELESS:
+            parts = [_caseless_run(key) for key in keys]
+            if min(len(part) for part in parts) < _SHARED_CASELESS:
+                return F.lit(True)
+    return functools.reduce(lambda a, b: a | b, [text.contains(part) for part in parts])
+
+
+def _caseless_run(text: str) -> str:
+    """The longest run of characters in ``text`` that are the same in upper and lower case."""
+    runs, run = [""], ""
+    for char in text:
+        run = run + char if char.lower() == char.upper() else ""
+        runs.append(run)
+    return max(runs, key=len)
 
 
 # ----------------------------------------------------------------------------------- preparation
@@ -212,10 +355,10 @@ def prejoined_rows(
         where,
     )
     day = day_column(df, columns.time, columns.time_format)
-    in_experiment, flight = experiment_flight(df, columns, flights)
+    in_experiment, add_flight = experiment_flight(df, columns, flights)
     keep = _in_period(day, period) & in_experiment & F.col(quote(columns.unit)).isNotNull()
     order = F.col(quote(columns.time)) if is_timestamp(df, columns.time) else day
-    selects = [F.col(quote(columns.unit)).alias(UNIT), flight.alias(FLIGHT), day.alias(DAY), order.alias(ORDER)]
+    selects = [F.col(quote(columns.unit)).alias(UNIT), F.col(FLIGHT), day.alias(DAY), order.alias(ORDER)]
     if exposure:
         exposure_day = day_column(df, exposure, columns.time_format)
         if is_timestamp(df, columns.time) and is_timestamp(df, exposure):
@@ -227,7 +370,7 @@ def prejoined_rows(
     selects += [F.col(quote(c)).cast("string").alias(c) for c in user_cols]
     selects += [_segment(c) for c in metric_segment_cols]
     selects += [F.col(quote(c)).alias(c) for c in inputs]
-    return df.where(keep).select(*selects)
+    return add_flight(df.where(keep)).select(*selects)
 
 
 def _earliest_value(col: str) -> Column:
@@ -311,9 +454,9 @@ def mapping_rows(
     """
     exposure = columns.exposure
     require_columns(df, [columns.unit, columns.flight, *([exposure] if exposure else []), *user_cols], where)
-    in_experiment, flight = experiment_flight(df, columns, flights)
+    in_experiment, add_flight = experiment_flight(df, columns, flights)
     keep = in_experiment & F.col(quote(columns.unit)).isNotNull()
-    selects = [F.col(quote(columns.unit)).alias(UNIT), flight.alias(FLIGHT)]
+    selects = [F.col(quote(columns.unit)).alias(UNIT), F.col(FLIGHT)]
     selects += [F.col(quote(c)).cast("string").alias(c) for c in user_cols]
     if exposure:
         if period is not None:
@@ -321,7 +464,7 @@ def mapping_rows(
         selects.append(day_column(df, exposure, columns.time_format).alias(EXPOSURE_DAY))
         if is_timestamp(df, exposure):
             selects.append(F.col(quote(exposure)).alias(EXPOSURE_TS))
-    return df.where(keep).select(*selects)
+    return add_flight(df.where(keep)).select(*selects)
 
 
 def prepare_mapping(

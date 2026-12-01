@@ -6,8 +6,9 @@ import logging
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import pandas as pd
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from . import aggregate, compare
@@ -147,6 +148,7 @@ class Experiment:
         hte_alpha: float = 0.001,
         hte_min_units: float = 10_000,
         hte_scale: str = "absolute",
+        suppress_below: Optional[int] = None,
         cache: bool = True,
     ) -> ExperimentResults:
         """Compare every treatment with control on every metric, overall and by segment.
@@ -167,6 +169,13 @@ class Experiment:
             part when both flights have at least ``hte_min_units`` units; HTE is flagged when the
             p-value is below ``hte_alpha``. ``hte_scale`` is ``"absolute"`` (differences) or
             ``"relative"`` (percentage differences).
+        suppress_below:
+            A small-cell floor, e.g. 10, for reports that must not show small groups of users. A
+            result row where either flight has 1 to ``suppress_below - 1`` units keeps only the
+            other flight's unit count: values, differences, variances and all inference are
+            withheld, and ``outcome`` is ``"suppressed"``. ``population`` withholds such counts too,
+            and ``sufficient_stats`` is left empty. It does not stop someone from working a hidden
+            value out of the others, e.g. the overall result minus the visible segments.
         cache:
             Persist each table's prepared rows (and the mapping) while it is analysed.
         """
@@ -175,6 +184,8 @@ class Experiment:
             raise ValueError("alpha must be in (0, 1).")
         if hte_scale not in ("absolute", "relative"):
             raise ValueError(f"hte_scale must be 'absolute' or 'relative', got {hte_scale!r}.")
+        if suppress_below is not None and not (float(suppress_below).is_integer() and suppress_below >= 1):
+            raise ValueError(f"suppress_below must be a positive whole number of units, got {suppress_below!r}.")
         spark = self._session(tables)
         comparisons: List[pd.DataFrame] = []
         populations: List[pd.DataFrame] = []
@@ -186,7 +197,7 @@ class Experiment:
                 mapping_population = (population.persist() if cache else population, has_timestamps)
             for table in tables:
                 self._analyze_table(
-                    table, spark, mapping_population, daily, alpha, enforce_min_sample, cache,
+                    table, spark, mapping_population, daily, alpha, enforce_min_sample, suppress_below, cache,
                     comparisons, populations, raw,
                 )
         finally:
@@ -212,11 +223,16 @@ class Experiment:
         settings = dict(
             start=self.start, end=self.end, flights=self.flights, daily=daily, alpha=alpha,
             enforce_min_sample=enforce_min_sample, hte_alpha=hte_alpha, hte_min_units=hte_min_units,
-            hte_scale=hte_scale, mode="mapping" if self.mapping is not None else "pre-joined",
+            hte_scale=hte_scale, suppress_below=suppress_below,
+            mode="mapping" if self.mapping is not None else "pre-joined",
         )
+        population = pd.concat(populations, ignore_index=True) if populations else pd.DataFrame()
+        if suppress_below and not population.empty:
+            population.loc[compare.small_cell(population["n"], suppress_below), "n"] = np.nan
+            raw = {}
         return ExperimentResults(
             result,
-            pd.concat(populations, ignore_index=True) if populations else pd.DataFrame(),
+            population,
             raw,
             self.flights,
             self.expected_traffic,
@@ -231,6 +247,7 @@ class Experiment:
         daily: bool,
         alpha: float,
         enforce_min_sample: bool,
+        suppress_below: Optional[int],
         cache: bool,
         comparisons: List[pd.DataFrame],
         populations: List[pd.DataFrame],
@@ -266,6 +283,7 @@ class Experiment:
                 comparisons.append(compare.compare_table(
                     table.name, keyed_part, sufficient_stats, counts, self.flights,
                     alpha=alpha, enforce_min_sample=enforce_min_sample, expected_traffic=self.expected_traffic,
+                    suppress_below=suppress_below,
                 ))
             raw[table.name] = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         finally:
@@ -340,26 +358,30 @@ class Experiment:
     def validate(self, table: MetricTable) -> pd.DataFrame:
         """Data checks for one MetricTable, as a small table of (check, value, ok).
 
-        Pre-joined mode checks the table: units in the date range, units seen in more than one
-        flight (left out of the analysis unless ``exclude_multi_flight_units`` is False), units whose
-        user segment values change between rows (the analysis uses the value on their earliest row),
-        and flights with no units. Mapping mode runs the same checks on the mapping and counts metric
-        rows whose unit is not mapped.
+        Pre-joined mode checks the table: units in the date range, rows that list more than one of
+        the flights (for a list flight column), units seen in more than one flight (left out of the
+        analysis unless ``exclude_multi_flight_units`` is False), units whose user segment values
+        change between rows (the analysis uses the value on their earliest row), and flights with no
+        units. Mapping mode runs the same checks on the mapping and counts metric rows whose unit is
+        not mapped.
         """
         spark = self._session([table])
         user_cols = segment_columns(self.user_segments)
         checks: List[Tuple[str, Any, Optional[bool]]] = []
         if self.mapping is None:
+            source, columns = load_source(table.source, spark), table.columns or self.columns
             rows = aggregate.prejoined_rows(
-                load_source(table.source, spark), table.columns or self.columns, self.period, self.flights,
+                source, columns, self.period, self.flights,
                 user_cols, table.metric_segment_columns, table.input_columns, f"MetricTable {table.name!r}",
             )
             checks.append(("rows in date range", rows.count(), None))
+            in_range = aggregate.day_column(source, columns.time, columns.time_format).between(
+                F.lit(self.start), F.lit(self.end))
+            checks += _several_flights_check(source, columns, self.flights, in_range)
         else:
             mapping_columns = self.mapping.columns or self.columns
-            rows = aggregate.mapping_rows(
-                load_source(self.mapping.source, spark), mapping_columns, None, self.flights, user_cols, "FlightMapping"
-            )
+            mapping = load_source(self.mapping.source, spark)
+            rows = aggregate.mapping_rows(mapping, mapping_columns, None, self.flights, user_cols, "FlightMapping")
             columns = table.columns or self.columns
             metric_df = load_source(table.source, spark)
             aggregate.require_columns(metric_df, [columns.unit, columns.time], f"MetricTable {table.name!r}")
@@ -370,6 +392,7 @@ class Experiment:
             unmatched = in_range.join(rows.select(UNIT).distinct(), on=UNIT, how="left_anti")
             checks.append(("metric rows in date range", in_range.count(), None))
             checks.append(("metric rows whose unit is not in the mapping", unmatched.count(), None))
+            checks += _several_flights_check(mapping, mapping_columns, self.flights)
         per_unit = rows.groupBy(UNIT).agg(
             F.countDistinct(FLIGHT).alias("__flights"),
             *[F.countDistinct(F.col(quote(c))).alias(f"__s{i}") for i, c in enumerate(user_cols)],
@@ -391,6 +414,19 @@ class Experiment:
         missing = [f for f in self.flights if f not in observed]
         checks.append(("flights without units", ", ".join(missing) or "none", not missing))
         return pd.DataFrame(checks, columns=["check", "value", "ok"])
+
+
+def _several_flights_check(
+    df: DataFrame, columns: Columns, flights: Sequence[str], in_range: Optional[Column] = None
+) -> List[Tuple[str, Any, Optional[bool]]]:
+    """For a list flight column, the rows that list more than one of the flights. Just for information:
+    ``flight_resolution`` decides what such a row means, and units in two flights have their own check."""
+    several = aggregate.several_flights(df, columns, flights)
+    if several is None:
+        return []
+    keep, count = several
+    rows = df.where(keep if in_range is None else keep & in_range)
+    return [("rows that list more than one flight", int(count(rows).first()["rows"]), None)]
 
 
 def _readable(sufficient_stats: pd.DataFrame, keyed_metrics: Sequence[Tuple[str, Metric]]) -> pd.DataFrame:
