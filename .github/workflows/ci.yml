@@ -8,17 +8,20 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - python: "3.9"
             pyspark: "pyspark>=3.3,<4"
+            os: ubuntu-24.04  # setup-python has no Python 3.9 for newer Ubuntu images
           - python: "3.12"
             pyspark: "pyspark>=3.5,<4"
+            os: ubuntu-latest
           - python: "3.12"
             pyspark: "pyspark>=4,<5"
+            os: ubuntu-latest
     name: python ${{ matrix.python }}, ${{ matrix.pyspark }}
     steps:
       - uses: actions/checkout@v5
